@@ -59,6 +59,18 @@ If you use pip instead, `requirements.txt` (core), `requirements-gui.txt` and `r
 start-gui-source.bat         # Windows
 ```
 
+#### Minimizing instability on the desktop
+
+Tick **Fix** beside any satellite parameters you want to keep, then click **Minimize Instability**. The app tries
+nearby values for the remaining fields and plots the best orbit it found. **Cancel** leaves your inputs unchanged.
+For example, fix both angles and a perturbation size of `0.05` AU to search only the initial speed.
+
+The search minimizes the largest distance from the Lagrange point divided by the starting distance, as shown in
+Analytics. It tries both directions along each free parameter in eight sweeps, halving the step each time. This
+is a local search, not a guarantee of a global minimum. Each trial uses the full simulation time and time step.
+At zero starting distance the ratio is undefined: the search starts at 1% of the star-planet distance if the
+perturbation size is free, or asks you to change it if fixed.
+
 ## Using the simulator from Python
 
 ```python

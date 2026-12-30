@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from lagrangepointapi import session
+from lagrangepointapi.optimization import minimize_instability
 from lagrangepointinputs import presets
 from lagrangepointsimulator.analytics import summarize
 
@@ -21,6 +22,76 @@ def default_inputs() -> dict[str, str]:
     inputs = {p["label"]: p["default"] for params in spec["groups"].values() for p in params}
     inputs[spec["lagrangeLabel"]] = spec["defaultLagrangeLabel"]
     return inputs
+
+
+def _instability(inputs: dict[str, str]) -> float:
+    run = session.Session()
+    assert run.apply_inputs(inputs) is None
+    run.sim.simulate()
+    score = summarize(run.sim).instability
+    assert score is not None
+    return score
+
+
+SATELLITE_FIELDS = ("perturbation size", "perturbation angle", "initial speed", "initial velocity angle")
+
+
+@pytest.mark.parametrize("free", SATELLITE_FIELDS)
+@pytest.mark.parametrize("step", ["12", "-12"])
+def test_minimize_only_changes_the_free_field_and_improves_the_reported_ratio(free: str, step: str) -> None:
+    inputs = default_inputs() | {"simulation time": "0.2", "time step": step, "perturbation size": "1/20"}
+    fixed = set(SATELLITE_FIELDS) - {free}
+    original = inputs.copy()
+    changes = minimize_instability(inputs, fixed)
+
+    assert inputs == original
+    assert changes is not None and changes.keys() == {free}
+    assert _instability(inputs | changes) < _instability(inputs)
+
+
+def test_minimize_keeps_expressions_and_blank_angles_at_the_lower_bound() -> None:
+    inputs = default_inputs() | {
+        "simulation time": "0.2",
+        "time step": "12",
+        "perturbation size": "1/20",
+        "initial velocity angle": "150+5",
+    }
+    assert _instability(inputs) == 1
+    assert minimize_instability(inputs, set()) == {}
+
+
+def test_minimize_can_start_from_zero_offset_when_size_is_free() -> None:
+    inputs = default_inputs() | {"simulation time": "0.1", "time step": "12"}
+    changes = minimize_instability(inputs, {"initial speed", "initial velocity angle", "perturbation angle"})
+
+    assert changes is not None and changes.keys() == {"perturbation size"}
+    assert np.isfinite(_instability(inputs | changes))
+
+
+def test_minimize_rejects_a_fixed_zero_offset() -> None:
+    with pytest.raises(ValueError, match="perturbation size"):
+        minimize_instability(default_inputs(), {"perturbation size"})
+
+
+def test_minimize_rejects_all_parameters_fixed() -> None:
+    with pytest.raises(ValueError, match="fixed"):
+        minimize_instability(default_inputs(), set(SATELLITE_FIELDS))
+
+
+def test_minimize_rejects_a_zero_time_step() -> None:
+    with pytest.raises(ValueError, match="time step"):
+        minimize_instability(default_inputs() | {"time step": "0"}, set())
+
+
+def test_minimize_validates_inputs_before_searching() -> None:
+    with pytest.raises(ValueError, match="initial speed"):
+        minimize_instability(default_inputs() | {"initial speed": "invalid"}, set())
+
+
+def test_cancelling_does_not_return_partial_changes() -> None:
+    inputs = default_inputs() | {"simulation time": "0.1", "time step": "12"}
+    cancel = iter([False, False, True])
+    assert minimize_instability(inputs, set(), cancelled=lambda: next(cancel)) is None
 
 
 def test_spec_describes_the_form_and_the_presets() -> None:

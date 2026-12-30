@@ -3,6 +3,7 @@ import time
 import traceback
 from collections.abc import Callable
 from pathlib import Path
+from threading import Event
 from typing import cast
 
 import numpy as np
@@ -21,11 +22,13 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMessageBox,
+    QProgressDialog,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
+from lagrangepointapi.optimization import minimize_instability
 from lagrangepointgui.orbit_plotter import Plotter
 from lagrangepointgui.preset_dialogs import PresetFileDialog
 from lagrangepointinputs.parameters import (
@@ -53,6 +56,8 @@ from lagrangepointsimulator.analytics import RunSummary, summarize
 type Input = str | float | None
 
 SIMULATE = "Simulate"
+
+MINIMIZE = "Minimize Instability"
 
 SAVE_PRESET = "Save…"
 
@@ -84,6 +89,7 @@ class _SimUi(QMainWindow):
         self._plotter = plotter
         self._plotted = False
         self.inputFields: dict[str, QLineEdit] = {}
+        self.fixedFields: dict[str, QCheckBox] = {}
         self.presetBox = QComboBox()
         self.textToButton: dict[str, QPushButton] = {}
         self.textToPresetButton: dict[str, QPushButton] = {}
@@ -184,12 +190,28 @@ class _SimUi(QMainWindow):
     def _addParams(self, paramCategory: str, params: tuple[Parameter, ...]) -> None:
         argLabel = QLabel(paramCategory)
         argLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._inputsLayout.addRow(argLabel)
+        satellite = paramCategory == "Satellite Parameters"
+        if satellite:
+            button = QPushButton(MINIMIZE)
+            button.setToolTip("Search nearby satellite parameters, keeping the fields marked Fix unchanged.")
+            self.textToButton[MINIMIZE] = button
+            self._inputsLayout.addRow(argLabel, button)
+        else:
+            self._inputsLayout.addRow(argLabel)
 
         for param in params:
             field = QLineEdit(param.default)
             self.inputFields[param.label] = field
-            self._inputsLayout.addRow(param.display_label, field)
+            if not satellite:
+                self._inputsLayout.addRow(param.display_label, field)
+                continue
+            fixed = QCheckBox("Fix")
+            fixed.setAccessibleName(f"Fix {param.label}")
+            self.fixedFields[param.label] = fixed
+            row = QHBoxLayout()
+            row.addWidget(field)
+            row.addWidget(fixed)
+            self._inputsLayout.addRow(param.display_label, row)
 
     def _addToggleConservedPlotsButton(self) -> None:
         conservedPlotsButton = QPushButton(TOGGLE_CONSERVED)
@@ -339,6 +361,7 @@ class _SimCtrl:
     def _connectSignals(self) -> None:
         buttonTextToAction = {
             SIMULATE: self._simulate,
+            MINIMIZE: self._minimize,
             TOGGLE_ANIMATION: self._view.toggleAnimation,
             PLOT_CONSERVED: self._plotConservedQuantities,
             TOGGLE_CONSERVED: self._view.toggleConservationPlots,
@@ -467,6 +490,46 @@ class _SimCtrl:
         lineEdit = self._view.presetBox.lineEdit()
         assert lineEdit
         lineEdit.returnPressed.connect(self._simulate)
+
+    def _minimize(self) -> None:
+        if self._calculating:
+            return
+
+        inputs = self._view.getInputTexts()
+        fixed = {label for label, box in self._view.fixedFields.items() if box.isChecked()}
+        cancelled = Event()
+        progress = QProgressDialog("Minimizing instability…", "Cancel", 0, 0, self._view)
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.canceled.connect(cancelled.set)
+        progress.show()
+
+        changes: dict[str, str] | None = None
+        error: str | None = None
+
+        def search() -> None:
+            nonlocal changes, error
+            try:
+                changes = minimize_instability(inputs, fixed, cancelled=cancelled.is_set)
+            except Exception as exc:  # noqa: BLE001
+                # Report failures on the GUI thread and always let the worker finish.
+                error = str(exc)
+
+        def finish() -> None:
+            progress.reset()
+            progress.deleteLater()
+            if cancelled.is_set():
+                return
+            if error is not None:
+                _displayErrorMessage(error)
+                return
+            if changes is not None:
+                for label, text in changes.items():
+                    self._view.inputFields[label].setText(text)
+                self._simulate()
+
+        self._view.stopAnimation()
+        self._disableButtons()
+        self._runInThread(search, [finish])
 
     def _simulate(self) -> None:
         if self._calculating:
